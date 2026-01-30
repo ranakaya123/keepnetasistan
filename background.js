@@ -294,6 +294,24 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       globalState = { ...globalState, ...request.state }
       sendResponse({ ok: true })
       break
+
+    // Optional: external UI (popup/options) "Previous" -> active tab content script
+    case 'assistantPrevWithBack':
+      (async () => {
+        try {
+          const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+          if (!tab?.id) {
+            sendResponse({ ok: false, error: 'No active tab' })
+            return
+          }
+          await safeSendMessage(tab.id, { action: 'assistantPrevWithBack' }, 3000)
+          sendResponse({ ok: true })
+        } catch (e) {
+          console.error('[Keepnet] assistantPrevWithBack forward error:', e)
+          sendResponse({ ok: false, error: e?.message || String(e) })
+        }
+      })()
+      return true
   }
   
   return false

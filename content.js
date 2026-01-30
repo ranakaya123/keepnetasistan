@@ -29,6 +29,46 @@ let screenshotCounter = 0
 // Dosya başına:
 let autoAdvanceTimer = null;
 
+/* ========== NAVIGATION SYNC HELPERS (SPA + back/forward) ========== */
+// Microsoft Security/Defender gibi SPA'lerde pushState/replaceState her zaman popstate tetiklemez.
+// Bu yüzden kendi "keepnet:navigation" event'imizi üretip URL değişimlerini daha güvenilir yakalıyoruz.
+(function installKeepnetNavigationHooks() {
+  try {
+    if (window.__keepnetNavHooksInstalled) return
+    window.__keepnetNavHooksInstalled = true
+
+    const dispatch = (type) => {
+      try {
+        window.dispatchEvent(new CustomEvent('keepnet:navigation', {
+          detail: { type, url: window.location.href, ts: Date.now() }
+        }))
+      } catch (e) {
+        // CustomEvent CSP/compat sorunlarında fallback
+        window.dispatchEvent(new Event('keepnet:navigation'))
+      }
+    }
+
+    const wrapHistory = (methodName) => {
+      const original = window.history && window.history[methodName]
+      if (typeof original !== 'function') return
+      window.history[methodName] = function (...args) {
+        const ret = original.apply(this, args)
+        dispatch(methodName)
+        return ret
+      }
+    }
+
+    wrapHistory('pushState')
+    wrapHistory('replaceState')
+
+    // back/forward navigasyonları
+    window.addEventListener('popstate', () => dispatch('popstate'), true)
+    window.addEventListener('hashchange', () => dispatch('hashchange'), true)
+  } catch (e) {
+    console.warn('[Keepnet] Navigation hooks install failed:', e)
+  }
+})()
+
 /* ========== i18n SYSTEM ========== */
 // Messages for different languages
 const MESSAGES = {
@@ -4691,6 +4731,7 @@ class KeepnetAssistant {
     this.lockPanelPosition = false    // Dil değişiminde panel pozisyonunu sabitle
     this.lastKnownUrl = window.location.href
     this.urlWatcher = null
+    this.simpleInputWatcherCleanup = null
     
     // Arrow-only indicator (for steps where highlight must not wrap the element)
     this.arrowIndicator = null
@@ -4698,6 +4739,63 @@ class KeepnetAssistant {
     this.arrowIndicatorRaf = null
     this.arrowIndicatorOnScroll = null
     this.arrowIndicatorOnResize = null
+  }
+
+  // IP gibi "sadece boş/dolu" kontrolü istenen input’lar için:
+  // - format/regex yok
+  // - input event ile anında stepResults güncellenir (Go/Fix için)
+  attachSimpleInputPresenceWatcher(step) {
+    try {
+      if (this.simpleInputWatcherCleanup) {
+        this.simpleInputWatcherCleanup()
+        this.simpleInputWatcherCleanup = null
+      }
+
+      if (!step || !step.name) return
+
+      const ipPresenceSteps = new Set([
+        'step9_ip_input',              // Workflow 1
+        'spambypass_step9_enter_ip',   // Workflow 4
+        'atplink_step8_enter_ip',      // Workflow 5
+        'atpattach_step8_enter_ip'     // Workflow 6
+      ])
+
+      if (!ipPresenceSteps.has(step.name)) return
+
+      const panel = document.querySelector('.ms-Panel-main, [role="dialog"]') || document
+
+      // Önce daha spesifik input’ları dene, sonra genel fallback
+      const input =
+        panel.querySelector('textarea') ||
+        panel.querySelector('input.ms-BasePicker-input') ||
+        panel.querySelector('input[role="combobox"]') ||
+        panel.querySelector('input[type="text"]:not([type="hidden"])')
+
+      if (!input) return
+
+      const update = async () => {
+        const val = (input.value ?? '')
+        const isFilled = val.length > 0 // trim yok: sadece dolu/boş
+
+        this.stepResults[step.id] = {
+          title: i18n(step.title),
+          valid: isFilled,
+          timestamp: new Date().toISOString()
+        }
+
+        // Fire-and-forget; UI akışını yavaşlatmasın
+        Storage.set(STORAGE_KEYS.STEP_RESULTS, this.stepResults).catch(() => {})
+      }
+
+      input.addEventListener('input', update, true)
+      update()
+
+      this.simpleInputWatcherCleanup = () => {
+        input.removeEventListener('input', update, true)
+      }
+    } catch (e) {
+      console.warn('[Keepnet] attachSimpleInputPresenceWatcher error:', e)
+    }
   }
   
   /**
@@ -5535,12 +5633,13 @@ class KeepnetAssistant {
       console.log('[Keepnet] Attaching Previous button handler...')
       const newPrevBtn = prevBtn.cloneNode(true)
       prevBtn.parentNode.replaceChild(newPrevBtn, prevBtn)
-      newPrevBtn.addEventListener('click', (e) => {
+      newPrevBtn.addEventListener('click', async (e) => {
           e.preventDefault()
           e.stopPropagation()
         console.log('[Keepnet] PREVIOUS BUTTON CLICKED')
         try {
-          this.prevStep()
+          // Step + browser back senkron (history.back) - SPA uyumlu
+          await this.prevStep({ syncBrowserBack: true })
         } catch (err) {
           console.error('[Keepnet] prevStep error:', err)
           alert('Hata: ' + (err?.message || err))
@@ -5889,6 +5988,9 @@ class KeepnetAssistant {
       
       // Otomatik doldurma (varsa)
       await this.autoFillForStep(step)
+
+      // Basit "boş/dolu" watcher’ları (özellikle IP input)
+      this.attachSimpleInputPresenceWatcher(step)
       
       // Manual timer başlat (7 saniyelik timer ÇALIŞMAZ - yukarıda kontrol edildi)
       if (step.manualTimer) {
@@ -7853,24 +7955,19 @@ ${i18n(step.licenseCheck.skipMessage)}`)
         console.log('[Keepnet] Checking IP input...')
         const panel = document.querySelector('.ms-Panel-main, [role="dialog"]')
         if (panel) {
-          // IP picker içindeki chip/tag'leri kontrol et (UI'lar değişken olduğu için geniş selector seti)
-          const ipArea =
-            panel.querySelector('[data-automation-id*="SenderIp"], [id*="SenderIp"], [aria-label*="IP picker"], [aria-label*="IP"]')?.closest('div') ||
-            panel
-          const ipChips = ipArea.querySelectorAll('.ms-BasePicker-text .ms-PickerPersona-container, .ms-TagItem, .ms-Persona-primaryText, [data-automation-id*="SenderIp"] .ms-BasePicker-text > div')
-          console.log('[Keepnet] IP chips found:', ipChips.length)
-          
-          // Alternatif: Metin kontrolü (kullanıcı 149.72.* dışında IP girebilir)
-          const ipRegex = /\b(?:\d{1,3}\.){3}\d{1,3}\b/
-          const ipText = ipArea.textContent || ipArea.innerText || ''
-          const hasIPText = ipRegex.test(ipText)
-          
-          // Bazı picker'larda input boş kalabilir; yine de chip/text yeterli sayılır
-          const hasIPs = ipChips.length > 0 || hasIPText
-          
-          if (!hasIPs) {
-            alert(i18n('validationNoIPs'))
-            return // Bir sonraki adıma geçme!
+          // Kullanıcı isteği: format/regex yok, sadece input boş/dolu
+          const ipInput =
+            panel.querySelector('textarea') ||
+            panel.querySelector('input.ms-BasePicker-input') ||
+            panel.querySelector('input[role="combobox"]') ||
+            panel.querySelector('input[type="text"]:not([type="hidden"])')
+
+          if (ipInput) {
+            const val = (ipInput.value ?? '')
+            if (val.length === 0) {
+              alert(i18n('validationNoIPs'))
+              return // Bir sonraki adıma geçme!
+            }
           }
         }
       }
@@ -7913,30 +8010,16 @@ ${i18n(step.licenseCheck.skipMessage)}`)
       // Step 9: IP girişi kontrolü
       if (stepName === 'spambypass_step9_enter_ip') {
         console.log('[Keepnet] Checking IP input...')
-        // IP'lerin eklenmiş olup olmadığını kontrol et (form içinde)
-        const ipContainer = document.querySelector('[data-automation-id="SenderIpRanges"], .ms-TextField-wrapper')
-        if (ipContainer) {
-          // Eklenmiş IP chip/tag'lerini bul
-          const ipTags = ipContainer.querySelectorAll('.ms-TagItem, [class*="tagItem"]')
-          const containerText = ipContainer.textContent || ''
-          // Hem eski chip/tag yapısını hem de sadece metin olarak girilmiş IP'leri destekle
-          const hasIPText = /\b\d{1,3}(?:\.\d{1,3}){3}\b/.test(containerText)
-          console.log('[Keepnet] IP tags found:', ipTags.length, 'hasIPText:', hasIPText)
-
-          let hasIPs = ipTags.length > 0 || hasIPText
-
-          // Ek olarak, dialog içindeki liste/grid yapısında IP var mı kontrol et (yeni Exchange UI için)
-          if (!hasIPs) {
-            const dialog = document.querySelector('[role="dialog"], .ms-Dialog-main, .ms-Callout-main, .ms-Panel-main')
-            if (dialog) {
-              const dialogText = dialog.textContent || ''
-              const hasDialogIP = /\b\d{1,3}(?:\.\d{1,3}){3}\b/.test(dialogText)
-              console.log('[Keepnet] Dialog-level IP search, hasDialogIP:', hasDialogIP)
-              hasIPs = hasDialogIP
-            }
-          }
-
-          if (!hasIPs) {
+        // Kullanıcı isteği: format/regex yok, sadece input boş/dolu
+        const panel = document.querySelector('.ms-Panel-main, [role="dialog"]') || document
+        const ipInput =
+          panel.querySelector('textarea') ||
+          panel.querySelector('input.ms-BasePicker-input') ||
+          panel.querySelector('input[role="combobox"]') ||
+          panel.querySelector('input[type="text"]:not([type="hidden"])')
+        if (ipInput) {
+          const val = (ipInput.value ?? '')
+          if (val.length === 0) {
             alert(i18n('validationNoIPs'))
             return
           }
@@ -7971,26 +8054,16 @@ ${i18n(step.licenseCheck.skipMessage)}`)
       // Step 8: IP girişi kontrolü
       if (stepName === 'atplink_step8_enter_ip') {
         console.log('[Keepnet] Checking IP input...')
-        const ipContainer = document.querySelector('[data-automation-id="SenderIpRanges"], .ms-TextField-wrapper')
-        if (ipContainer) {
-          const ipTags = ipContainer.querySelectorAll('.ms-TagItem, [class*="tagItem"]')
-          const containerText = ipContainer.textContent || ''
-          const hasIPText = /\b\d{1,3}(?:\.\d{1,3}){3}\b/.test(containerText)
-          console.log('[Keepnet] IP tags found:', ipTags.length, 'hasIPText:', hasIPText)
-
-          let hasIPs = ipTags.length > 0 || hasIPText
-
-          if (!hasIPs) {
-            const dialog = document.querySelector('[role="dialog"], .ms-Dialog-main, .ms-Callout-main, .ms-Panel-main')
-            if (dialog) {
-              const dialogText = dialog.textContent || ''
-              const hasDialogIP = /\b\d{1,3}(?:\.\d{1,3}){3}\b/.test(dialogText)
-              console.log('[Keepnet] Dialog-level IP search, hasDialogIP:', hasDialogIP)
-              hasIPs = hasDialogIP
-            }
-          }
-
-          if (!hasIPs) {
+        // Kullanıcı isteği: format/regex yok, sadece input boş/dolu
+        const panel = document.querySelector('.ms-Panel-main, [role="dialog"]') || document
+        const ipInput =
+          panel.querySelector('textarea') ||
+          panel.querySelector('input.ms-BasePicker-input') ||
+          panel.querySelector('input[role="combobox"]') ||
+          panel.querySelector('input[type="text"]:not([type="hidden"])')
+        if (ipInput) {
+          const val = (ipInput.value ?? '')
+          if (val.length === 0) {
             alert(i18n('validationNoIPs'))
             return
           }
@@ -8037,26 +8110,16 @@ ${i18n(step.licenseCheck.skipMessage)}`)
       // Step 8: IP girişi kontrolü
       if (stepName === 'atpattach_step8_enter_ip') {
         console.log('[Keepnet] Checking IP input...')
-        const ipContainer = document.querySelector('[data-automation-id="SenderIpRanges"], .ms-TextField-wrapper')
-        if (ipContainer) {
-          const ipTags = ipContainer.querySelectorAll('.ms-TagItem, [class*="tagItem"]')
-          const containerText = ipContainer.textContent || ''
-          const hasIPText = /\b\d{1,3}(?:\.\d{1,3}){3}\b/.test(containerText)
-          console.log('[Keepnet] IP tags found:', ipTags.length, 'hasIPText:', hasIPText)
-
-          let hasIPs = ipTags.length > 0 || hasIPText
-
-          if (!hasIPs) {
-            const dialog = document.querySelector('[role="dialog"], .ms-Dialog-main, .ms-Callout-main, .ms-Panel-main')
-            if (dialog) {
-              const dialogText = dialog.textContent || ''
-              const hasDialogIP = /\b\d{1,3}(?:\.\d{1,3}){3}\b/.test(dialogText)
-              console.log('[Keepnet] Dialog-level IP search, hasDialogIP:', hasDialogIP)
-              hasIPs = hasDialogIP
-            }
-          }
-
-          if (!hasIPs) {
+        // Kullanıcı isteği: format/regex yok, sadece input boş/dolu
+        const panel = document.querySelector('.ms-Panel-main, [role="dialog"]') || document
+        const ipInput =
+          panel.querySelector('textarea') ||
+          panel.querySelector('input.ms-BasePicker-input') ||
+          panel.querySelector('input[role="combobox"]') ||
+          panel.querySelector('input[type="text"]:not([type="hidden"])')
+        if (ipInput) {
+          const val = (ipInput.value ?? '')
+          if (val.length === 0) {
             alert(i18n('validationNoIPs'))
             return
           }
@@ -8144,7 +8207,96 @@ ${i18n(step.licenseCheck.skipMessage)}`)
     }
     
     if (this.currentStep <= 1) return
-    await this.executeStep(this.currentStep - 1)
+
+    const targetStepNum = this.currentStep - 1
+
+    // Default: browser history ile senkron (UI'dan çağrılırken true gönderiyoruz)
+    // Eski çağrılar için geriye dönük uyumluluk: parametre yoksa syncBrowserBack=false değil, true kabul edelim.
+    // (Metod imzası geriye dönük kalıyor; JS'de extra argümanlar ignore edilmez, bu yüzden "arguments" kontrolü yapıyoruz.)
+    const opts = (arguments && arguments.length > 0 && typeof arguments[0] === 'object')
+      ? arguments[0]
+      : { syncBrowserBack: true }
+    const syncBrowserBack = opts?.syncBrowserBack !== false
+
+    // History'de geri gidilecek sayfa yoksa: sadece adımı geri al
+    const canGoBack = syncBrowserBack && window.history && typeof window.history.back === 'function' && window.history.length > 1
+    if (!canGoBack) {
+      console.log(`[Keepnet] No browser history to go back (history.length=${window.history?.length}). Step-only prev.`)
+      await this.executeStep(targetStepNum)
+      return
+    }
+
+    // Tam sayfa navigasyonunda content script yeniden yükleneceği için,
+    // hedef step'i ÖNCEDEN kaydediyoruz (restore mekanizması kullanacak).
+    await Storage.set(STORAGE_KEYS.CURRENT_STEP, targetStepNum)
+
+    const startUrl = window.location.href
+    console.log(`[Keepnet] Attempting browser back + step sync. history.length=${window.history.length}, from=${startUrl}`)
+
+    // URL değişimini SPA + klasik navigasyon için izle
+    const waitForUrlChange = (timeoutMs = 1500) => {
+      return new Promise((resolve) => {
+        let done = false
+        let lastUrl = startUrl
+
+        const finish = (reason) => {
+          if (done) return
+          done = true
+          cleanup()
+          resolve({
+            changed: window.location.href !== startUrl,
+            url: window.location.href,
+            reason: reason || 'unknown'
+          })
+        }
+
+        const check = (reason) => {
+          const now = window.location.href
+          if (now !== lastUrl) lastUrl = now
+          if (now !== startUrl) finish(reason || 'url_changed')
+        }
+
+        const onNav = () => setTimeout(() => check('keepnet:navigation'), 0)
+        const onPop = () => setTimeout(() => check('popstate'), 0)
+        const onHash = () => setTimeout(() => check('hashchange'), 0)
+
+        const pollId = window.setInterval(() => check('poll'), 75)
+        const timeoutId = window.setTimeout(() => finish('timeout'), timeoutMs)
+
+        const cleanup = () => {
+          window.clearInterval(pollId)
+          window.clearTimeout(timeoutId)
+          window.removeEventListener('keepnet:navigation', onNav, true)
+          window.removeEventListener('popstate', onPop, true)
+          window.removeEventListener('hashchange', onHash, true)
+        }
+
+        window.addEventListener('keepnet:navigation', onNav, true)
+        window.addEventListener('popstate', onPop, true)
+        window.addEventListener('hashchange', onHash, true)
+      })
+    }
+
+    try {
+      window.history.back()
+    } catch (e) {
+      console.warn('[Keepnet] history.back() threw, falling back to step-only:', e)
+      await this.executeStep(targetStepNum)
+      return
+    }
+
+    // SPA ise burada devam eder; tam sayfa nav ise script unload olur (bu kod çalışmaz) ama storage restore devreye girer.
+    const navResult = await waitForUrlChange(1500)
+    if (navResult.changed) {
+      console.log(`[Keepnet] Back navigation detected (${navResult.reason}). New URL: ${navResult.url}`)
+      // Router/render settle için kısa bekleme
+      await Utils.sleep(150)
+    } else {
+      console.log(`[Keepnet] Back navigation NOT detected (${navResult.reason}). Step-only prev.`)
+    }
+
+    // Yeni URL'de (SPA) ya da aynı sayfada (back başarısız) step'i çalıştır
+    await this.executeStep(targetStepNum)
   }
   
   async showSummary() {
@@ -8750,6 +8902,26 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       console.log("[Keepnet] Screenshot captured notification received")
       sendResponse({ ok: true })
       return false
+    
+    // External trigger (background/popup/etc): previous step + browser back
+    case 'assistantPrevWithBack':
+      (async () => {
+        try {
+          if (!assistantInstance && window.assistant) {
+            assistantInstance = window.assistant
+          }
+          if (!assistantInstance) {
+            sendResponse({ ok: false, error: 'Assistant not initialized' })
+            return
+          }
+          await assistantInstance.prevStep({ syncBrowserBack: true })
+          sendResponse({ ok: true })
+        } catch (e) {
+          console.error('[Keepnet] assistantPrevWithBack error:', e)
+          sendResponse({ ok: false, error: e?.message || String(e) })
+        }
+      })()
+      return true
   }
   
   return false
